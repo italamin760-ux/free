@@ -18,16 +18,35 @@ ALLOWED = re.compile(
 def valid(url):
     return bool(url and ALLOWED.match(url))
 
+COOKIE_SRC = "/etc/secrets/cookies.txt"  # Render "Secret File"
+
+def base_opts(tmp=None):
+    """Common yt-dlp options: JS runtime for YouTube + optional cookies."""
+    opts = {"quiet": True, "noplaylist": True, "js_runtimes": {"node": {}}}
+    if os.path.exists(COOKIE_SRC):
+        # copy because /etc/secrets is read-only and yt-dlp may rewrite the file
+        dst = os.path.join(tmp or tempfile.gettempdir(), "cookies.txt")
+        shutil.copyfile(COOKIE_SRC, dst)
+        opts["cookiefile"] = dst
+    return opts
+
+def friendly(e):
+    msg = str(e)
+    if "not a bot" in msg or "Sign in" in msg:
+        return "YouTube blocked the server (bot check). Add cookies.txt or use a different host."
+    return "Error: " + re.sub(r"\x1b\[[0-9;]*m", "", msg)[-300:]
+
 @app.get("/api/info")
 def info():
     url = request.args.get("url", "")
     if not valid(url):
         return jsonify(error="Only YouTube, Instagram and Facebook links are supported."), 400
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True}) as ydl:
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
             d = ydl.extract_info(url, download=False)
-    except Exception:
-        return jsonify(error="Could not read this video. It may be private or unavailable."), 400
+    except Exception as e:
+        app.logger.error("info failed: %s", e)
+        return jsonify(error=friendly(e)), 400
 
     heights = sorted({f["height"] for f in d.get("formats", [])
                       if f.get("height") and f.get("vcodec") != "none"}, reverse=True)
@@ -45,7 +64,8 @@ def download():
         return jsonify(error="Unsupported link."), 400
 
     tmp = tempfile.mkdtemp()
-    opts = {"quiet": True, "noplaylist": True, "outtmpl": os.path.join(tmp, "%(title).80s.%(ext)s")}
+    opts = base_opts(tmp)
+    opts["outtmpl"] = os.path.join(tmp, "%(title).80s.%(ext)s")
     if q == "audio":
         opts.update(format="bestaudio/best",
                     postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}])
@@ -57,11 +77,13 @@ def download():
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
-    except Exception:
+    except Exception as e:
+        app.logger.error("download failed: %s", e)
         shutil.rmtree(tmp, ignore_errors=True)
-        return jsonify(error="Download failed."), 500
+        return jsonify(error=friendly(e)), 500
 
-    path = os.path.join(tmp, os.listdir(tmp)[0])
+    files = [f for f in os.listdir(tmp) if f != "cookies.txt"]
+    path = os.path.join(tmp, files[0])
 
     @after_this_request
     def cleanup(resp):
